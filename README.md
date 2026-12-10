@@ -1,6 +1,6 @@
 # Grand Fantasia Server Tools
 
-Scripts para instalação, configuração e gerenciamento de servidores privados de Grand Fantasia em ambiente Linux.
+Scripts para instalação, configuração e gerenciamento de servidor privado de Grand Fantasia em ambiente Linux.
 VERSÃO 0.74 SERVER E CLIENT 
 
 ## Arquivos disponíveis
