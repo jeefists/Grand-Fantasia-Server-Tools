@@ -1,0 +1,1366 @@
+#!/usr/bin/env bash
+
+# ==========================================================
+# GRAND FANTASIA - INSTALLATION MANAGER VERSÃO 0.74 SERVER E CLIENT 
+# Usuario gf_game / PostgreSQL 18 / Ubuntu
+# ==========================================================
+
+set -Eeuo pipefail
+
+# ==========================================================
+# 1. VARIAVEIS GERAIS
+# ==========================================================
+
+SERVER_DIR="/opt/gf_server"
+SERVER_USER=""
+SERVER_GROUP=""
+WEB_DIR="${SERVER_DIR}/_utils/web"
+APACHE_DIR="/var/www/html"
+
+DB_GAME="gf_gs"
+DB_LOGIN="gf_ls"
+DB_ACCOUNT="gf_ms"
+
+DB_USER="gf_game"
+DB_PASSWORD="gfgame"
+
+# Usuario exclusivo do portal de cadastro (Apache/PHP).
+DB_WEB_USER="gf_web"
+DB_WEB_PASSWORD="gfweb"
+
+gateway_fb="GatewayServer"
+login_fb="LoginServer"
+mission_fb="MissionServer"
+ticket_fb="TicketServer"
+
+world101_fb="WorldServer101"
+world102_fb="WorldServer102"
+
+
+zone101_fb="ZoneServer101"
+zone102_fb="ZoneServer102"
+
+
+# Offsets originais documentados.
+# NAO UTILIZADOS: os binarios serao preservados.
+gateway_offset="16AE07"
+login_local_offset="14D1FA"
+login_offset="152007"
+mission_offset="4AEA27"
+ticket_offset="11B74B"
+world_local_offset="38A7BB"
+world_offset="3E2C27"
+zone_offset="81BD07"
+
+PG_VERSION="18"
+PG_CLUSTER_DIR="/etc/postgresql/${PG_VERSION}/main"
+
+MAIN_CONFIG="${SERVER_DIR}/setup.ini"
+GATEWAY_CONFIG="${SERVER_DIR}/GatewayServer/setup.ini"
+
+DB_DIR="${SERVER_DIR}/_utils/db"
+
+MODE=""
+HOST_IP=""
+
+# ==========================================================
+# 2. FUNCOES DE MENSAGEM
+# ==========================================================
+
+log() {
+    echo "[INFO] $*"
+}
+
+warn() {
+    echo "[AVISO] $*" >&2
+}
+
+error() {
+    echo "[ERRO] $*" >&2
+    exit 1
+}
+
+# ==========================================================
+# 3. VERIFICACAO DO AMBIENTE
+# ==========================================================
+
+check_environment() {
+
+    log "Verificando ambiente..."
+
+    [[ "$EUID" -eq 0 ]] ||
+        error "Execute o instalador como root ou com sudo."
+
+    [[ -d "$SERVER_DIR" ]] ||
+        error "Diretorio nao encontrado: $SERVER_DIR"
+
+    log "Ambiente verificado."
+}
+
+
+# ==========================================================
+# 4. SELECAO DO USUARIO LINUX DO SERVIDOR
+# ==========================================================
+
+select_server_user() {
+
+    log "Selecionando usuario Linux para executar o servidor..."
+
+    local -a users=()
+    local choice
+    local i
+
+    # Lista contas existentes de usuarios comuns.
+    # Exclui root, sudo e nobody.
+    mapfile -t users < <(
+        getent passwd |
+        awk -F: '
+            $3 >= 1000 && $3 < 60000 &&
+            $1 != "root" && $1 != "sudo" && $1 != "nobody" {
+                print $1
+            }
+        ' |
+        sort -u
+    )
+
+    (( ${#users[@]} > 0 )) ||
+        error "Nenhum usuario Linux disponivel para selecao. Crie uma conta de usuario antes de executar o modo full."
+
+    echo
+    echo "======================================"
+    echo "     USUARIO DO GRAND FANTASIA"
+    echo "======================================"
+
+    for i in "${!users[@]}"; do
+        echo "$((i + 1))) ${users[i]}"
+    done
+    echo
+
+    read -r -p "Selecione o usuario [1-${#users[@]}]: " choice
+
+    [[ "$choice" =~ ^[0-9]+$ ]] ||
+        error "Opcao de usuario invalida."
+
+    (( choice >= 1 && choice <= ${#users[@]} )) ||
+        error "Opcao de usuario fora da lista."
+
+    SERVER_USER="${users[$((choice - 1))]}"
+    SERVER_GROUP="$(id -gn "$SERVER_USER")" ||
+        error "Nao foi possivel identificar o grupo primario de $SERVER_USER."
+
+    log "Usuario selecionado: $SERVER_USER"
+    log "Grupo primario: $SERVER_GROUP"
+}
+
+
+# ==========================================================
+# 5. SELECAO E VALIDACAO DO IP
+# ==========================================================
+
+validate_ipv4() {
+
+    local ip="$1"
+    local octet
+    local -a parts
+
+    [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+        return 1
+
+    IFS='.' read -r -a parts <<< "$ip"
+
+    [[ "${#parts[@]}" -eq 4 ]] ||
+        return 1
+
+    for octet in "${parts[@]}"; do
+        [[ "$octet" =~ ^[0-9]{1,3}$ ]] ||
+            return 1
+
+        (( 10#$octet <= 255 )) ||
+            return 1
+    done
+
+    return 0
+}
+
+select_server_ip() {
+
+    log "Identificando enderecos IPv4..."
+
+    local -a ips_array=()
+    local option
+    local custom_ip
+    local i
+
+    mapfile -t ips_array < <(
+        ip -o -4 addr show scope global |
+        awk '{split($4,a,"/"); print a[1]}'
+    )
+
+    echo
+    echo "======================================"
+    echo "        AVAILABLE SERVER IPS"
+    echo "======================================"
+
+    for i in "${!ips_array[@]}"; do
+        echo "$((i + 1)). ${ips_array[i]}"
+    done
+
+    echo "$(( ${#ips_array[@]} + 1 )). Custom IP"
+    echo
+
+    read -r -p "Select Option: " option
+
+    [[ "$option" =~ ^[0-9]+$ ]] ||
+        error "Opcao invalida."
+
+    if (( option >= 1 && option <= ${#ips_array[@]} )); then
+        HOST_IP="${ips_array[$((option - 1))]}"
+
+    elif (( option == ${#ips_array[@]} + 1 )); then
+        read -r -p "Enter Your IP: " custom_ip
+
+        validate_ipv4 "$custom_ip" ||
+            error "Endereco IPv4 invalido."
+
+        HOST_IP="$custom_ip"
+
+    else
+        error "Opcao invalida."
+    fi
+
+    log "IP selecionado: $HOST_IP"
+}
+
+# ==========================================================
+# 6. DEPENDENCIAS BASICAS
+# ==========================================================
+
+install_dependencies() {
+
+    log "Atualizando lista de pacotes..."
+
+    apt-get update ||
+        error "Falha ao atualizar pacotes."
+
+    local packages=(
+        ca-certificates
+        curl
+        wget
+        gnupg
+        lsb-release
+        software-properties-common
+        net-tools
+        iproute2
+        iputils-ping
+        dnsutils
+        unzip
+        zip
+        tar
+        xz-utils
+        file
+        binutils
+        procps
+        psmisc
+        rsync
+        sudo
+    )
+
+    log "Instalando dependencias basicas..."
+
+    apt-get install -y "${packages[@]}" ||
+        error "Falha na instalacao das dependencias."
+
+    log "Dependencias basicas instaladas."
+}
+
+# ==========================================================
+# 7. INSTALACAO DO POSTGRESQL 18
+# ==========================================================
+
+install_postgresql() {
+
+    log "Configurando repositorio PostgreSQL..."
+
+    local codename
+    local key_tmp
+
+    . /etc/os-release
+    codename="$VERSION_CODENAME"
+
+    install -d -m 0755 /usr/share/postgresql-common/pgdg
+
+    key_tmp="$(mktemp)"
+
+    if ! curl -fsSL \
+        https://www.postgresql.org/media/keys/ACCC4CF8.asc |
+        gpg --dearmor > "$key_tmp"; then
+
+        rm -f "$key_tmp"
+        error "Falha ao obter chave PostgreSQL."
+    fi
+
+    install -m 0644 "$key_tmp" \
+        /usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg
+
+    rm -f "$key_tmp"
+
+    echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg] https://apt.postgresql.org/pub/repos/apt ${codename}-pgdg main" \
+        > /etc/apt/sources.list.d/pgdg.list
+
+    log "Atualizando repositorios..."
+
+    apt-get update ||
+        error "Falha ao atualizar repositorios."
+
+    log "Instalando PostgreSQL ${PG_VERSION}..."
+
+    apt-get install -y \
+        "postgresql-${PG_VERSION}" \
+        "postgresql-client-${PG_VERSION}" ||
+        error "Falha ao instalar PostgreSQL."
+
+    systemctl enable --now postgresql ||
+        error "Falha ao iniciar PostgreSQL."
+
+    log "PostgreSQL instalado."
+}
+
+# ==========================================================
+# 8. INSTALACAO APACHE E PHP
+# ==========================================================
+
+install_web_stack() {
+
+    log "Instalando Apache e PHP..."
+
+    apt-get install -y \
+        apache2 \
+        php \
+        php-cli \
+        php-pgsql \
+        libapache2-mod-php ||
+        error "Falha ao instalar Apache/PHP."
+
+    systemctl enable --now apache2 ||
+        error "Falha ao iniciar Apache."
+
+    log "Apache e PHP instalados."
+}
+# ==========================================================
+# 8.1. COPIA DOS ARQUIVOS DO PORTAL WEB
+# ==========================================================
+
+install_web_files() {
+
+    log "Instalando arquivos do portal web..."
+
+    [[ -d "$WEB_DIR" ]] ||
+        error "Diretorio do portal nao encontrado: $WEB_DIR"
+
+    mkdir -p "$APACHE_DIR" ||
+        error "Falha ao preparar diretorio do Apache."
+
+    rsync -a --delete \
+        "$WEB_DIR/" \
+        "$APACHE_DIR/" ||
+        error "Falha ao copiar arquivos do portal web."
+
+    chown -R root:www-data "$APACHE_DIR" ||
+        error "Falha ao ajustar proprietario dos arquivos web."
+
+    find "$APACHE_DIR" -type d -exec chmod 750 {} + ||
+        error "Falha ao ajustar permissoes dos diretorios web."
+
+    find "$APACHE_DIR" -type f -exec chmod 640 {} + ||
+        error "Falha ao ajustar permissoes dos arquivos web."
+
+    log "Arquivos do portal copiados para $APACHE_DIR."
+}
+
+# ==========================================================
+# 9. VERIFICACAO DO POSTGRESQL
+# ==========================================================
+
+check_postgresql() {
+
+    log "Verificando PostgreSQL..."
+
+    command -v psql >/dev/null 2>&1 ||
+        error "Cliente PostgreSQL nao encontrado."
+
+    command -v pg_lsclusters >/dev/null 2>&1 ||
+        error "pg_lsclusters nao encontrado."
+
+    pg_lsclusters --no-header |
+        awk '$1 == "18" && $4 == "online" { found=1 }
+             END { exit !found }' ||
+        error "Cluster PostgreSQL 18 nao encontrado ou offline."
+
+    runuser -u postgres -- pg_isready -q ||
+        error "PostgreSQL nao esta respondendo."
+
+    log "PostgreSQL funcionando."
+}
+
+# ==========================================================
+# 9.1. CONFIGURACAO DE AUTENTICACAO DO GRAND FANTASIA
+# ==========================================================
+
+configure_postgresql_auth() {
+
+    log "Configurando autenticacao MD5 para o Grand Fantasia..."
+
+    local hba_file
+    local temp_file
+
+    hba_file="$(
+        runuser -u postgres -- psql \
+            -X \
+            -d postgres \
+            -tAc "SHOW hba_file;"
+    )"
+
+    [[ -f "$hba_file" ]] ||
+        error "Arquivo pg_hba.conf nao encontrado: $hba_file"
+
+    temp_file="$(mktemp "${hba_file}.XXXXXX")" ||
+        error "Falha ao criar arquivo temporario."
+
+    # Insere a regra especifica no inicio do arquivo.
+    # Remove versoes anteriores dessa mesma regra.
+
+    {
+        printf '%s\n' "# Grand Fantasia - PostgreSQL MD5"
+        printf '%s\n' "host    gf_gs,gf_ls,gf_ms    gf_game    127.0.0.1/32    md5"
+
+        awk '
+            $1 == "host" &&
+            $2 == "gf_gs,gf_ls,gf_ms" &&
+            $3 == "gf_game" &&
+            $4 == "127.0.0.1/32" {
+                next
+            }
+
+            { print }
+        ' "$hba_file"
+
+    } > "$temp_file" || {
+        rm -f "$temp_file"
+        error "Falha ao atualizar pg_hba.conf."
+    }
+
+    # Preserva proprietario e permissoes originais.
+
+    chown --reference="$hba_file" "$temp_file"
+    chmod --reference="$hba_file" "$temp_file"
+
+    mv -f "$temp_file" "$hba_file" ||
+        error "Falha ao substituir pg_hba.conf."
+
+    log "Regra MD5 configurada."
+
+    # Recarrega configuracao sem reiniciar o banco.
+
+    pg_ctlcluster "$PG_VERSION" main reload ||
+        error "Falha ao recarregar PostgreSQL."
+
+    runuser -u postgres -- pg_isready -q ||
+        error "PostgreSQL nao respondeu apos a recarga."
+
+    # Verifica somente erros reais de leitura do pg_hba.conf.
+    # O formato -tA remove cabecalho e rodape do psql,
+    # evitando falso positivo quando a consulta nao retorna erros.
+
+    local hba_errors
+
+    hba_errors="$(
+        runuser -u postgres -- psql \
+            -X \
+            -v ON_ERROR_STOP=1 \
+            -d postgres \
+            -tA \
+            -c "SELECT format(
+                    'Linha %s: %s',
+                    line_number,
+                    error
+                )
+                FROM pg_hba_file_rules
+                WHERE error IS NOT NULL;"
+    )" || error "Falha ao consultar pg_hba_file_rules."
+
+    if [[ -n "$hba_errors" ]]; then
+        printf '%s\\n' "$hba_errors" >&2
+        error "PostgreSQL encontrou erros no pg_hba.conf."
+    fi
+
+    log "Autenticacao PostgreSQL configurada."
+}
+
+# ==========================================================
+# 10. CRIACAO E CONFIGURACAO DO USUARIO gf_game
+# ==========================================================
+
+create_game_user() {
+
+    log "Criando ou atualizando usuario PostgreSQL ${DB_USER}..."
+
+    runuser -u postgres -- psql \
+        -X \
+        -v ON_ERROR_STOP=1 \
+        -v app_password="$DB_PASSWORD" \
+        -d postgres <<'SQL'
+
+-- Forca o armazenamento da senha em MD5.
+SET password_encryption = 'md5';
+
+SELECT format(
+    'CREATE ROLE gf_game LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE',
+    :'app_password'
+)
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM pg_roles
+    WHERE rolname = 'gf_game'
+)
+\gexec
+
+SELECT format(
+    'ALTER ROLE gf_game WITH LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE',
+    :'app_password'
+)
+WHERE EXISTS (
+    SELECT 1
+    FROM pg_roles
+    WHERE rolname = 'gf_game'
+)
+\gexec
+
+SQL
+
+    log "Usuario ${DB_USER} configurado com senha MD5."
+}
+
+# ==========================================================
+# 11. VERIFICACAO DOS BANCOS
+# ==========================================================
+
+db_exists() {
+
+    local db="$1"
+
+    runuser -u postgres -- psql \
+        -X \
+        -d postgres \
+        -tAc "SELECT EXISTS (
+            SELECT 1 FROM pg_database
+            WHERE datname = '$db'
+        );"
+}
+
+check_databases() {
+
+    log "Verificando bancos existentes..."
+
+    local db
+
+    for db in "$DB_GAME" "$DB_LOGIN" "$DB_ACCOUNT"; do
+        if [[ "$(db_exists "$db")" == "t" ]]; then
+            warn "Banco ja existe: $db"
+        else
+            log "Banco ainda nao existe: $db"
+        fi
+    done
+}
+
+prepare_full_databases() {
+
+    log "Verificando bancos que serao recriados pelo modo full..."
+
+    local db
+    local confirmation
+    local -a existing_dbs=()
+
+    for db in "$DB_GAME" "$DB_LOGIN" "$DB_ACCOUNT"; do
+        if [[ "$(db_exists "$db")" == "t" ]]; then
+            existing_dbs+=("$db")
+        fi
+    done
+
+    if [[ "${#existing_dbs[@]}" -eq 0 ]]; then
+        log "Nenhum dos bancos do Grand Fantasia existe. Nao ha nada para apagar."
+        return 0
+    fi
+
+    echo
+    warn "O modo FULL vai APAGAR e recriar os bancos abaixo:"
+    for db in "${existing_dbs[@]}"; do
+        echo "  - $db"
+    done
+    echo
+    warn "TODOS OS DADOS EXISTENTES nesses bancos serao perdidos."
+    read -r -p 'Para confirmar, digite APAGAR: ' confirmation
+
+    if [[ "$confirmation" != "APAGAR" ]]; then
+        error "Operacao cancelada. Nenhum banco foi apagado."
+    fi
+
+    for db in "${existing_dbs[@]}"; do
+        log "Apagando banco existente: $db..."
+
+        runuser -u postgres -- dropdb --if-exists --force "$db" ||
+            error "Falha ao apagar o banco $db."
+    done
+
+    log "Bancos existentes removidos. O modo full criara bancos novos."
+}
+
+# ==========================================================
+# 12. CRIACAO DOS BANCOS
+# ==========================================================
+
+create_databases() {
+
+    log "Verificando possibilidade de criacao..."
+
+    local db
+
+    # Nao apaga nem sobrescreve bancos existentes.
+
+    for db in "$DB_GAME" "$DB_LOGIN" "$DB_ACCOUNT"; do
+        if [[ "$(db_exists "$db")" == "t" ]]; then
+            error "Banco $db ja existe. Criacao cancelada para evitar sobrescrita."
+        fi
+    done
+
+    log "Criando bancos do Grand Fantasia..."
+
+    for db in "$DB_GAME" "$DB_LOGIN" "$DB_ACCOUNT"; do
+
+        log "Criando $db..."
+
+        runuser -u postgres -- createdb \
+            --encoding=UTF8 \
+            --template=template0 \
+            "$db" ||
+            error "Falha ao criar $db."
+
+    done
+
+    log "Tres bancos criados."
+}
+
+# ==========================================================
+# 13. IMPORTACAO DOS SQL
+# ==========================================================
+
+import_databases() {
+
+    log "Iniciando importacao dos bancos..."
+
+    local db
+    local sql_file
+    local temp_sql
+
+    for db in "$DB_GAME" "$DB_LOGIN" "$DB_ACCOUNT"; do
+
+        sql_file="${DB_DIR}/${db}.sql"
+
+        [[ -f "$sql_file" ]] ||
+            error "Arquivo SQL nao encontrado: $sql_file"
+
+        log "Preparando arquivo SQL de $db..."
+
+        temp_sql="$(mktemp /tmp/gf-import-XXXXXX.sql)" ||
+            error "Falha ao criar arquivo temporario."
+
+        # Copia o SQL com proprietario postgres.
+
+        if ! install -o postgres -g postgres -m 0600 \
+            "$sql_file" "$temp_sql"; then
+
+            rm -f "$temp_sql"
+            error "Falha ao preparar arquivo SQL de $db."
+
+        fi
+
+        log "Importando $db..."
+
+        if ! runuser -u postgres -- psql \
+            -X \
+            -v ON_ERROR_STOP=1 \
+            -d "$db" \
+            -f "$temp_sql"; then
+
+            rm -f "$temp_sql"
+            error "Falha ao importar $db."
+
+        fi
+
+        rm -f "$temp_sql"
+
+        log "$db importado."
+
+    done
+
+    log "Importacao concluida."
+}
+
+# ==========================================================
+# 14. PERMISSOES DO USUARIO gf_game
+# ==========================================================
+
+grant_game_privileges() {
+
+    log "Concedendo permissoes ao usuario ${DB_USER}..."
+
+    local db
+
+    for db in "$DB_GAME" "$DB_LOGIN" "$DB_ACCOUNT"; do
+
+        log "Configurando permissoes em ${db}..."
+
+        runuser -u postgres -- psql \
+            -X \
+            -v ON_ERROR_STOP=1 \
+            -d "$db" <<SQL
+
+GRANT CONNECT ON DATABASE ${db} TO ${DB_USER};
+
+GRANT USAGE ON SCHEMA public TO ${DB_USER};
+
+GRANT ALL PRIVILEGES
+ON ALL TABLES IN SCHEMA public
+TO ${DB_USER};
+
+GRANT ALL PRIVILEGES
+ON ALL SEQUENCES IN SCHEMA public
+TO ${DB_USER};
+
+GRANT EXECUTE
+ON ALL FUNCTIONS IN SCHEMA public
+TO ${DB_USER};
+
+ALTER DEFAULT PRIVILEGES
+FOR ROLE postgres
+IN SCHEMA public
+GRANT ALL PRIVILEGES ON TABLES TO ${DB_USER};
+
+ALTER DEFAULT PRIVILEGES
+FOR ROLE postgres
+IN SCHEMA public
+GRANT ALL PRIVILEGES ON SEQUENCES TO ${DB_USER};
+
+ALTER DEFAULT PRIVILEGES
+FOR ROLE postgres
+IN SCHEMA public
+GRANT EXECUTE ON FUNCTIONS TO ${DB_USER};
+
+SQL
+
+    done
+
+    log "Permissoes concedidas nos tres bancos."
+}
+
+
+# ==========================================================
+# 14.1. USUARIO E PERMISSOES DO SITE (gf_web)
+# ==========================================================
+
+configure_web_user() {
+
+    log "Criando ou atualizando usuario PostgreSQL ${DB_WEB_USER}..."
+
+    # O usuario do site fica separado do usuario utilizado pelos binarios.
+    # Nao recebe acesso a gf_gs nem privilegios administrativos.
+
+    runuser -u postgres -- psql \
+        -X \
+        -v ON_ERROR_STOP=1 \
+        -v web_password="$DB_WEB_PASSWORD" \
+        -d postgres <<'SQL'
+SELECT format(
+    'CREATE ROLE gf_web LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE',
+    :'web_password'
+)
+WHERE NOT EXISTS (
+    SELECT 1 FROM pg_roles WHERE rolname = 'gf_web'
+)
+\gexec
+
+SELECT format(
+    'ALTER ROLE gf_web WITH LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE',
+    :'web_password'
+)
+WHERE EXISTS (
+    SELECT 1 FROM pg_roles WHERE rolname = 'gf_web'
+)
+\gexec
+SQL
+
+    log "Concedendo permissoes limitadas ao portal..."
+
+    # gf_ls: consulta/criacao de contas e geracao do ID pelo sequence.
+    runuser -u postgres -- psql \
+        -X \
+        -v ON_ERROR_STOP=1 \
+        -d "$DB_LOGIN" <<'SQL'
+GRANT CONNECT ON DATABASE gf_ls TO gf_web;
+GRANT USAGE ON SCHEMA public TO gf_web;
+GRANT SELECT, INSERT, UPDATE ON TABLE public.accounts TO gf_web;
+
+-- Sequencia utilizada diretamente pelo cadastro.php.
+CREATE SEQUENCE IF NOT EXISTS public.accounts_web_id_seq
+    START WITH 2
+    INCREMENT BY 1
+    MINVALUE 0
+    NO MAXVALUE
+    CACHE 1;
+
+GRANT USAGE, SELECT
+ON SEQUENCE public.accounts_web_id_seq
+TO gf_web;
+
+-- Descobre a sequencia realmente vinculada a accounts.id.
+-- Evita assumir um nome fixo que pode variar conforme o SQL importado.
+DO $$
+DECLARE
+    accounts_id_sequence text;
+BEGIN
+    accounts_id_sequence := pg_get_serial_sequence('public.accounts', 'id');
+
+    IF accounts_id_sequence IS NOT NULL THEN
+        EXECUTE format(
+            'GRANT USAGE, SELECT ON SEQUENCE %s TO gf_web',
+            accounts_id_sequence::regclass
+        );
+        RAISE NOTICE 'Permissao concedida na sequencia %', accounts_id_sequence;
+    ELSE
+        RAISE NOTICE 'A coluna public.accounts.id nao possui sequencia serial/identity vinculada.';
+    END IF;
+END
+$$;
+SQL
+
+    # gf_ms: consulta e cadastro do registro correspondente ao portal.
+    runuser -u postgres -- psql \
+        -X \
+        -v ON_ERROR_STOP=1 \
+        -d "$DB_ACCOUNT" <<'SQL'
+GRANT CONNECT ON DATABASE gf_ms TO gf_web;
+GRANT USAGE ON SCHEMA public TO gf_web;
+GRANT SELECT, INSERT, UPDATE ON TABLE public.tb_user TO gf_web;
+SQL
+
+    log "Usuario ${DB_WEB_USER} configurado com senha definida no instalador."
+}
+
+
+# ==========================================================
+# 15. ATUALIZACAO DE ARQUIVOS INI
+# ==========================================================
+
+update_ini_key() {
+
+    local file="$1"
+    local key="$2"
+    local value="$3"
+    local temp_file
+
+    [[ -f "$file" ]] ||
+        error "Arquivo de configuracao nao encontrado: $file"
+
+    temp_file="$(mktemp "${file}.XXXXXX")"
+
+    awk -v key="$key" -v value="$value" '
+        BEGIN { found=0 }
+
+        $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
+            print key "=" value
+            found=1
+            next
+        }
+
+        { print }
+
+        END {
+            if (!found)
+                print key "=" value
+        }
+    ' "$file" > "$temp_file" ||
+        error "Falha ao atualizar $key em $file."
+
+    chmod --reference="$file" "$temp_file"
+    chown --reference="$file" "$temp_file"
+
+    mv -f "$temp_file" "$file" ||
+        error "Falha ao substituir $file."
+}
+
+configure_game_credentials() {
+
+    log "Atualizando credenciais nos arquivos do jogo..."
+
+    update_ini_key "$MAIN_CONFIG" "GameDBUser" "$DB_USER"
+    update_ini_key "$MAIN_CONFIG" "GameDBPassword" "$DB_PASSWORD"
+
+    update_ini_key "$MAIN_CONFIG" "AccountDBUser" "$DB_USER"
+    update_ini_key "$MAIN_CONFIG" "AccountDBPW" "$DB_PASSWORD"
+
+    update_ini_key "$GATEWAY_CONFIG" "AccountDBUser" "$DB_USER"
+    update_ini_key "$GATEWAY_CONFIG" "AccountDBPW" "$DB_PASSWORD"
+
+    log "Credenciais dos arquivos INI atualizadas."
+}
+
+# ==========================================================
+# 16. ATUALIZACAO DOS IPS NOS BANCOS
+# ==========================================================
+
+update_world_ip() {
+
+    local ip="$1"
+
+    log "Atualizando IP da tabela worlds..."
+
+    runuser -u postgres -- psql \
+        -X \
+        -v ON_ERROR_STOP=1 \
+        -v host_ip="$ip" \
+        -d "$DB_LOGIN" <<'SQL'
+
+UPDATE worlds
+SET ip = :'host_ip';
+
+SQL
+
+}
+
+update_internal_ip() {
+
+    local ip="$1"
+
+    log "Atualizando IP interno do servidor..."
+
+    runuser -u postgres -- psql \
+        -X \
+        -v ON_ERROR_STOP=1 \
+        -v host_ip="$ip" \
+        -d "$DB_GAME" <<'SQL'
+
+UPDATE serverstatus
+SET int_address = :'host_ip';
+
+SQL
+
+}
+
+update_external_ip() {
+
+    local ip="$1"
+
+    log "Atualizando IP externo do servidor..."
+
+    runuser -u postgres -- psql \
+        -X \
+        -v ON_ERROR_STOP=1 \
+        -v host_ip="$ip" \
+        -d "$DB_GAME" <<'SQL'
+
+UPDATE serverstatus
+SET ext_address = :'host_ip'
+WHERE ext_address <> 'none';
+
+SQL
+
+}
+
+# ==========================================================
+# 17. ATUALIZACAO COMPLETA DOS IPS
+# ==========================================================
+
+update_all_ips() {
+
+    update_world_ip "$HOST_IP"
+    update_internal_ip "$HOST_IP"
+    update_external_ip "$HOST_IP"
+
+    log "IPs atualizados."
+}
+
+# ==========================================================
+# 17.1. PROPRIEDADE E PERMISSOES DO SERVIDOR
+# ==========================================================
+
+apply_server_permissions() {
+
+    log "Aplicando propriedade e permissoes ao servidor..."
+
+    # O diretorio principal pertence ao usuario de execucao.
+    chown "$SERVER_USER:$SERVER_GROUP" "$SERVER_DIR" ||
+        error "Falha ao alterar o proprietario de $SERVER_DIR."
+
+    chmod 750 "$SERVER_DIR" ||
+        error "Falha ao ajustar permissoes de $SERVER_DIR."
+
+    # Altera tudo dentro de SERVER_DIR, exceto o arquivo ./install.
+    # Cada arquivo e diretorio recebe permissao 750.
+    find "$SERVER_DIR" -mindepth 1 ! -path "$SERVER_DIR/install" \
+        -exec chown "$SERVER_USER:$SERVER_GROUP" {} + ||
+        error "Falha ao alterar o proprietario dos arquivos do servidor."
+
+    find "$SERVER_DIR" -mindepth 1 ! -path "$SERVER_DIR/install" \
+        -exec chmod 750 {} + ||
+        error "Falha ao ajustar permissoes dos arquivos do servidor."
+
+    # Permite que o Apache leia os arquivos de configuracao do portal.
+    apt-get update
+    apt-get install -y acl
+    setfacl -m u:www-data:x /opt
+    setfacl -m u:www-data:x "$SERVER_DIR"
+    setfacl -R -m u:www-data:rX "$SERVER_DIR/config"
+    log "Propriedade e permissoes aplicadas. O arquivo install foi preservado."
+}
+
+# ==========================================================
+# 17.2. PATCH E COPIA DOS BINARIOS WORLD/ZONESERVER
+# ==========================================================
+
+patch_binary() {
+
+    local binary="$1"
+    local offset="$2"
+    local value="$3"
+    local field_size="$4"
+
+    local offset_decimal
+    local value_size
+    local padding
+    local temp_field
+
+    [[ -f "$binary" ]] ||
+        error "Binario nao encontrado: $binary"
+
+    offset_decimal=$((16#$offset))
+    value_size=${#value}
+
+    (( value_size <= field_size )) ||
+        error "Valor excede o tamanho do campo no offset $offset."
+
+    temp_field="$(mktemp)" ||
+        error "Falha ao criar campo temporario."
+
+    printf '%s' "$value" > "$temp_field"
+
+    padding=$((field_size - value_size))
+
+    if (( padding > 0 )); then
+        dd if=/dev/zero bs=1 count="$padding" status=none >> "$temp_field" ||
+            error "Falha ao preencher campo do binario."
+    fi
+
+    dd if="$temp_field" of="$binary" \
+        bs=1 seek="$offset_decimal" conv=notrunc status=none ||
+        error "Falha ao aplicar patch no offset $offset."
+
+    rm -f "$temp_field"
+}
+
+patch_and_copy_world_zone_binaries() {
+
+    log "Aplicando patches nos binarios WorldServer e ZoneServer..."
+
+    local bin_dir="$SERVER_DIR/_utils/bin"
+    local local_ip
+    local external_ip
+    local temp_world
+    local temp_zone
+
+    local oct1 oct2 oct3 oct4
+
+    [[ -f "$bin_dir/WorldServer" ]] ||
+        error "Binario original nao encontrado: $bin_dir/WorldServer"
+
+    [[ -f "$bin_dir/ZoneServer" ]] ||
+        error "Binario original nao encontrado: $bin_dir/ZoneServer"
+
+    # Confere se os quatro diretorios de destino ja existem.
+
+    local dir
+
+    for dir in \
+        "$SERVER_DIR/WorldServer101" \
+        "$SERVER_DIR/WorldServer102" \
+        "$SERVER_DIR/ZoneServer101" \
+        "$SERVER_DIR/ZoneServer102"; do
+
+        [[ -d "$dir" ]] ||
+            error "Diretorio de destino nao encontrado: $dir"
+    done
+
+    IFS='.' read -r oct1 oct2 oct3 oct4 <<< "$HOST_IP"
+
+    # Formatos utilizados pelos binarios.
+    local_ip="${oct1}.${oct2}."
+    external_ip="${oct1}.${oct2}.${oct3}.0"
+
+    log "IP interno do binario: $local_ip"
+    log "IP externo do binario: $external_ip"
+
+    temp_world="$(mktemp)"
+    temp_zone="$(mktemp)"
+
+    # Cria copias temporarias. Os originais permanecem intactos.
+    cp "$bin_dir/WorldServer" "$temp_world" ||
+        error "Falha ao copiar WorldServer original."
+
+    cp "$bin_dir/ZoneServer" "$temp_zone" ||
+        error "Falha ao copiar ZoneServer original."
+
+    # WorldServer: IP interno e externo.
+    patch_binary "$temp_world" "$world_local_offset" "$local_ip" 8
+    patch_binary "$temp_world" "$world_offset" "$external_ip" 15
+
+    # ZoneServer: IP externo.
+    patch_binary "$temp_zone" "$zone_offset" "$external_ip" 15
+
+    # Copia os binarios modificados para os diretorios existentes.
+    install -m 0750 "$temp_world" "$SERVER_DIR/WorldServer101/WorldServer"
+    install -m 0750 "$temp_world" "$SERVER_DIR/WorldServer102/WorldServer"
+
+    install -m 0750 "$temp_zone" "$SERVER_DIR/ZoneServer101/ZoneServer"
+    install -m 0750 "$temp_zone" "$SERVER_DIR/ZoneServer102/ZoneServer"
+
+    rm -f "$temp_world" "$temp_zone"
+
+    log "WorldServer e ZoneServer modificados e copiados com sucesso."
+}
+
+
+# ==========================================================
+# 18. MODO FULL
+# ==========================================================
+
+mode_full() {
+
+    log "Iniciando instalacao completa..."
+
+    select_server_user
+    select_server_ip
+    patch_and_copy_world_zone_binaries
+    install_dependencies
+    install_postgresql
+    install_web_stack
+    install_web_files
+
+    check_postgresql
+    prepare_full_databases
+    configure_postgresql_auth
+
+    create_game_user
+    create_databases
+    import_databases
+
+    grant_game_privileges
+    configure_web_user
+    configure_game_credentials
+
+    update_all_ips
+
+    systemctl restart postgresql
+    systemctl restart apache2
+
+    apply_server_permissions
+
+    log "SERVER INSTALLATION COMPLETE!"
+}
+
+# ==========================================================
+# 19. MODO DB
+# ==========================================================
+
+mode_db() {
+
+    log "Iniciando configuracao dos bancos..."
+
+    select_server_ip
+
+    check_postgresql
+    configure_postgresql_auth
+    check_databases
+
+    create_game_user
+    create_databases
+    import_databases
+
+    grant_game_privileges
+    configure_web_user
+    configure_game_credentials
+
+    update_all_ips
+
+    log "DB RESTORATION COMPLETE!"
+}
+
+# ==========================================================
+# 20. MODO PATCH
+# ==========================================================
+
+mode_patch() {
+
+    log "Iniciando atualizacao interna e externa..."
+
+    select_server_ip
+
+    check_postgresql
+
+    update_all_ips
+
+    log "SERVER INTERNAL AND EXTERNAL IP PATCH DONE!"
+}
+
+# ==========================================================
+# 21. MODO EXTERNAL
+# ==========================================================
+
+mode_external() {
+
+    log "Iniciando atualizacao do IP externo..."
+
+    select_server_ip
+
+    check_postgresql
+
+    update_world_ip "$HOST_IP"
+    update_external_ip "$HOST_IP"
+
+    log "SERVER EXTERNAL IP PATCH DONE!"
+}
+
+# ==========================================================
+# 22. MODO LOCAL
+# ==========================================================
+
+mode_local() {
+
+    log "Iniciando atualizacao do IP local..."
+
+    select_server_ip
+
+    check_postgresql
+
+    update_world_ip "$HOST_IP"
+    update_internal_ip "$HOST_IP"
+
+    log "SERVER LOCAL IP PATCH DONE!"
+}
+
+# ==========================================================
+# 23. MENU INTERATIVO
+# ==========================================================
+
+select_mode() {
+
+    echo
+    echo "======================================"
+    echo "       GRAND FANTASIA INSTALLER"
+    echo "======================================"
+    echo
+    echo "1) full      - Instalacao completa"
+    echo "2) db        - Configuracao dos bancos"
+    echo "3) patch     - Atualizar IP interno/externo"
+    echo "4) external  - Atualizar IP externo"
+    echo "5) local     - Atualizar IP interno"
+    echo
+
+    local choice
+
+    read -r -p "Select Option [1-5]: " choice
+
+    case "$choice" in
+        1) MODE="full" ;;
+        2) MODE="db" ;;
+        3) MODE="patch" ;;
+        4) MODE="external" ;;
+        5) MODE="local" ;;
+        *) error "Opcao invalida." ;;
+    esac
+}
+
+# ==========================================================
+# 24. AJUDA
+# ==========================================================
+
+show_help() {
+
+    echo
+    echo "---------- GRAND FANTASIA INSTALLER ----------"
+    echo
+    echo "Uso:"
+    echo "sudo ./install full"
+    echo "    Instalacao completa"
+    echo
+    echo "sudo ./install db"
+    echo "    Criacao e importacao dos bancos"
+    echo
+    echo "sudo ./install patch"
+    echo "    Atualizacao dos IPs interno e externo"
+    echo
+    echo "sudo ./install external"
+    echo "    Atualizacao do IP externo"
+    echo
+    echo "sudo ./install local"
+    echo "    Atualizacao do IP interno"
+    echo
+    echo "sudo ./install"
+    echo "    Abre o menu interativo"
+    echo
+}
+
+# ==========================================================
+# 25. EXECUCAO PRINCIPAL
+# ==========================================================
+
+main() {
+
+    if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+        show_help
+        return 0
+    fi
+
+    check_environment
+    MODE="${1:-}"
+
+    if [[ -z "$MODE" ]]; then
+        select_mode
+    fi
+
+    case "$MODE" in
+        full)
+            mode_full
+            ;;
+
+        db)
+            mode_db
+            ;;
+
+        patch)
+            mode_patch
+            ;;
+
+        external)
+            mode_external
+            ;;
+
+        local)
+            mode_local
+            ;;
+
+        *)
+            show_help
+            error "Modo invalido: $MODE"
+            ;;
+    esac
+}
+
+main "$@"

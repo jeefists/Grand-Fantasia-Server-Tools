@@ -1,0 +1,28 @@
+
+# Logs
+*.log
+logs/
+
+# Configurações locais
+setup.ini
+**/setup.ini
+.env
+.env.*
+
+# Bancos de dados e backups
+*.sql
+*.dump
+*.backup
+
+# Binários originais
+WorldServer
+ZoneServer
+LoginServer
+GatewayServer
+MissionServer
+TicketServer
+
+# Arquivos temporários
+*.tmp
+*.swp
+*~

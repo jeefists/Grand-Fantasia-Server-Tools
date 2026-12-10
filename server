@@ -1,0 +1,255 @@
+
+#!/usr/bin/env bash
+##VERSÃO 0.74 SERVER E CLIENT 
+export LC_ALL=C
+
+SERVER_DIR="/opt/gf_server"
+SERVER_USER="$(stat -c '%U' "$SERVER_DIR")"
+LOG_DIR="$SERVER_DIR/logs"
+
+B='\033[40;36m'
+W='\033[40;37m'
+G='\033[40;32m'
+R='\033[40;31m'
+Y='\033[40;33m'
+
+check_user() {
+    if [[ "$(id -un)" != "$SERVER_USER" ]]; then
+        echo -e "${R}Execute como usuário ${SERVER_USER}.${W}"
+        exit 1
+    fi
+}
+
+find_service_pid() {
+    local directory="$1"
+    local executable="$2"
+    local target="$SERVER_DIR/$directory/$executable"
+    local proc pid current_exe
+
+    for proc in /proc/[0-9]*; do
+        pid="${proc##*/}"
+        current_exe=$(readlink "$proc/exe" 2>/dev/null) || continue
+
+        if [[ "$current_exe" == "$target" ]]; then
+            echo "$pid"
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+service_running() {
+    local pid
+
+    pid=$(find_service_pid "$1" "$2") || return 1
+    kill -0 "$pid" 2>/dev/null
+}
+
+start_service() {
+    local name="$1"
+    local directory="$2"
+    local executable="$3"
+    local delay="$4"
+    shift 4
+
+    local binary="$SERVER_DIR/$directory/$executable"
+    local pid
+
+    echo -ne "${B}[>] ${name}${W}\r"
+    sleep "$delay"
+
+    if [[ ! -x "$binary" ]]; then
+        echo -e "\n${R}Executável não encontrado: $binary${W}"
+        return 1
+    fi
+
+    if service_running "$directory" "$executable"; then
+        echo -e "\n${Y}${name} já está em execução.${W}"
+        return 1
+    fi
+
+    (
+        cd "$SERVER_DIR/$directory" || exit 1
+        exec "./$executable" "$@"
+    ) > "$LOG_DIR/$name.log" 2>&1 &
+
+    pid=$!
+
+    sleep 1
+
+    if kill -0 "$pid" 2>/dev/null &&
+       [[ "$(readlink "/proc/$pid/exe" 2>/dev/null)" == "$binary" ]]; then
+        echo -e "${G}${name} iniciado (PID $pid).${W}"
+        return 0
+    fi
+
+    echo -e "\n${R}ERRO ao iniciar ${name}. Verifique o log.${W}"
+    return 1
+}
+
+start_server() {
+    echo -e "${G}STARTING SERVER!${W}"
+
+    mkdir -p "$LOG_DIR" || return 1
+
+    if [[ ! -w "$LOG_DIR" ]]; then
+        echo -e "${R}Sem permissão para gravar em $LOG_DIR.${W}"
+        return 1
+    fi
+
+    local item
+    local name directory executable
+
+    for item in \
+        "TicketServer:TicketServer:TicketServer" \
+        "GatewayServer:GatewayServer:GatewayServer" \
+        "MissionServer:MissionServer:MissionServer" \
+        "WorldServer101:WorldServer101:WorldServer" \
+        "ZoneServer101:ZoneServer101:ZoneServer" \
+        "WorldServer102:WorldServer102:WorldServer" \
+        "ZoneServer102:ZoneServer102:ZoneServer" \
+        "LoginServer:LoginServer:LoginServer"
+    do
+        IFS=: read -r name directory executable <<< "$item"
+
+        if [[ ! -x "$SERVER_DIR/$directory/$executable" ]]; then
+            echo -e "${R}Executável ausente: $directory/$executable${W}"
+            return 1
+        fi
+
+        if service_running "$directory" "$executable"; then
+            echo -e "${Y}${name} já está em execução. Inicialização cancelada.${W}"
+            return 1
+        fi
+    done
+
+    start_service TicketServer TicketServer TicketServer 1 -p 7777 || return 1
+    start_service GatewayServer GatewayServer GatewayServer 3 || return 1
+    start_service MissionServer MissionServer MissionServer 3 || return 1
+
+    start_service WorldServer101 WorldServer101 WorldServer 3 || return 1
+    start_service ZoneServer101 ZoneServer101 ZoneServer 5 || return 1
+
+    start_service WorldServer102 WorldServer102 WorldServer 4 || return 1
+    start_service ZoneServer102 ZoneServer102 ZoneServer 5 || return 1
+
+    start_service LoginServer LoginServer LoginServer 4 || return 1
+
+    echo ""
+    echo -e "${G}SERVER START COMMAND COMPLETED!${W}"
+    show_memory
+}
+
+stop_service() {
+    local name="$1"
+    local directory="$2"
+    local executable="$3"
+    local pid
+
+    pid=$(find_service_pid "$directory" "$executable") || {
+        echo -e "${Y}${name}: não estava em execução.${W}"
+        return
+    }
+
+    echo -ne "${B}Parando ${name} (PID $pid)...${W}"
+
+    kill -TERM "$pid" 2>/dev/null
+
+    for ((i=0; i<10; i++)); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            echo -e " ${G}OK${W}"
+            return
+        fi
+        sleep 1
+    done
+
+    echo -e "\n${R}${name} não encerrou após SIGTERM.${W}"
+    echo "Nenhum encerramento forçado foi executado."
+}
+
+stop_server() {
+    echo -e "${R}STOPPING SERVER!${W}"
+
+    stop_service LoginServer LoginServer LoginServer
+
+    stop_service ZoneServer102 ZoneServer102 ZoneServer
+    stop_service WorldServer102 WorldServer102 WorldServer
+
+    stop_service ZoneServer101 ZoneServer101 ZoneServer
+    stop_service WorldServer101 WorldServer101 WorldServer
+
+    stop_service MissionServer MissionServer MissionServer
+    stop_service GatewayServer GatewayServer GatewayServer
+    stop_service TicketServer TicketServer TicketServer
+
+    echo ""
+    echo -e "${G}STOP COMMAND COMPLETED!${W}"
+    show_memory
+}
+
+show_status() {
+    echo -e "${G}GRAND FANTASIA SERVER STATUS${W}"
+    echo ""
+
+    show_service_status TicketServer TicketServer TicketServer
+    show_service_status GatewayServer GatewayServer GatewayServer
+    show_service_status MissionServer MissionServer MissionServer
+
+    show_service_status WorldServer101 WorldServer101 WorldServer
+    show_service_status ZoneServer101 ZoneServer101 ZoneServer
+
+    show_service_status WorldServer102 WorldServer102 WorldServer
+    show_service_status ZoneServer102 ZoneServer102 ZoneServer
+
+    show_service_status LoginServer LoginServer LoginServer
+
+    echo ""
+    show_memory
+}
+
+show_service_status() {
+    local name="$1"
+    local directory="$2"
+    local executable="$3"
+    local pid
+
+    if pid=$(find_service_pid "$directory" "$executable"); then
+        echo -e "${G}[ONLINE]${W} $name (PID $pid)"
+    else
+        echo -e "${R}[OFFLINE]${W} $name"
+    fi
+}
+
+show_memory() {
+    local memory
+    memory=$(free -m | awk '/^Mem:/ {print $7}')
+    echo -e "${B}Memory Available: ${Y}${memory} MB${W}"
+}
+
+restart_server() {
+    stop_server
+    sleep 2
+    start_server
+}
+
+check_user
+
+case "$1" in
+    start)
+        start_server
+        ;;
+    stop)
+        stop_server
+        ;;
+    restart)
+        restart_server
+        ;;
+    status)
+        show_status
+        ;;
+    *)
+        echo "Uso: $0 {start|stop|restart|status}"
+        exit 1
+        ;;
+esac
